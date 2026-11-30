@@ -111,19 +111,34 @@ class QuotaCache:
 
 def _post_json(url: str, body: Dict[str, Any], headers: Dict[str, str],
                timeout: int = 15) -> Dict[str, Any]:
-    """发一个 JSON POST，返回解析后的 dict；非 2xx 抛 RuntimeError。"""
+    """发一个 JSON POST，返回解析后的 dict；非 2xx 抛 RuntimeError。
+
+    网络抖动（连接失败/超时）自动重试一次；HTTP 错误与凭据失效不重试。
+    面向用户的 reason 一律用中文，绝不把 URLError / TimeoutError 这类
+    异常类名直接显示在额度表里——用户看到会以为程序坏了。
+    """
     req = urllib.request.Request(
         url, data=_json.dumps(body).encode("utf-8"),
         headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            raise RuntimeError("凭据已失效，请到「账号配置」重新获取") from None
-        raise RuntimeError(f"HTTP {exc.code}") from None
-    except Exception as exc:
-        raise RuntimeError(type(exc).__name__) from None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise RuntimeError("凭据已失效，请到「账号配置」重新获取") from None
+            raise RuntimeError(f"HTTP {exc.code}") from None
+        except OSError as exc:
+            # 连接失败/DNS/超时都属于可恢复的抖动，重试一次再定性。
+            if attempt == 0:
+                time.sleep(0.6)
+                continue
+            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                raise RuntimeError("连接超时，请稍后重试") from None
+            raise RuntimeError("网络连接失败，请检查网络后重试") from None
+        except Exception:
+            raise RuntimeError("查询失败，请稍后重试") from None
     try:
         data = _json.loads(raw)
     except ValueError:
@@ -231,6 +246,63 @@ def _earliest_expiry(accounts: Any) -> tuple[str, Optional[float]]:
     first = min(groups)
     group = groups[first]
     return group["when"].strftime("%Y-%m-%d %H:%M"), group["credits"]
+
+
+def _trae_earliest_expiry(packs: Any) -> tuple[str, Optional[float]]:
+    """找 Trae 最早到期、且**还有余额**的一批积分，返回 (时间, 积分)。
+
+    真实响应每个资源包带 `entitlement_base_info.quota.credits_limit`（总额）
+    和 `usage.credits_amount`（已用）。快到期但已用完的包（例如每月赠送的
+    500 分）对使用者没有意义，不能当成「最近到期」显示——用户关心的是
+    「还能用的积分什么时候过期」。同一天到期的余额按天合并。
+    """
+    if not isinstance(packs, list):
+        return "", None
+    groups: Dict[Any, Dict[str, Any]] = {}
+    fallback: List[datetime] = []
+    for pack in packs:
+        if not isinstance(pack, dict):
+            continue
+        base = pack.get("entitlement_base_info")
+        base = base if isinstance(base, dict) else {}
+        raw = base.get("end_time")
+        if raw is None:
+            raw = pack.get("expire_time")
+        moment = _parse_time(raw)
+        if moment is None or moment.year > 9000:
+            continue
+        fallback.append(moment)
+        quota_info = base.get("quota")
+        quota_info = quota_info if isinstance(quota_info, dict) else {}
+        limit = _num(quota_info.get("credits_limit"))
+        if limit is None:
+            extra = base.get("product_extra")
+            extra = extra if isinstance(extra, dict) else {}
+            pkg_extra = extra.get("package_extra")
+            pkg_extra = pkg_extra if isinstance(pkg_extra, dict) else {}
+            nested = pkg_extra.get("quota")
+            nested = nested if isinstance(nested, dict) else {}
+            limit = _num(nested.get("credits_limit"))
+        if limit is None:
+            continue  # 没有额度上限的包（基础「免费」包）不参与展示
+        usage = pack.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        left = limit - (_num(usage.get("credits_amount")) or 0.0)
+        if left <= 0:
+            continue  # 已用完，即使快到期也不算
+        day = moment.date()
+        group = groups.setdefault(day, {"when": moment, "credits": 0.0})
+        group["credits"] += left
+        if moment < group["when"]:
+            group["when"] = moment
+    if groups:
+        first = min(groups)
+        group = groups[first]
+        return group["when"].strftime("%Y-%m-%d %H:%M"), group["credits"]
+    # 老接口/简化响应没有 credits_limit：退回最早到期时间，但不显示积分数
+    if fallback:
+        return min(fallback).strftime("%Y-%m-%d %H:%M"), None
+    return "", None
 
 
 def _workbuddy(account: Account, cred, info: QuotaInfo) -> QuotaInfo:
@@ -397,20 +469,12 @@ def _trae(account: Account, cred, info: QuotaInfo) -> QuotaInfo:
             info.expires_at = moment.strftime("%Y-%m-%d %H:%M")
             break
     if not info.expires_at:
-        # 真实响应里到期时间在资源包的 entitlement_base_info.end_time（秒级）
-        ends = []
-        packs = data.get("user_entitlement_pack_list")
-        if isinstance(packs, list):
-            for pack in packs:
-                if not isinstance(pack, dict):
-                    continue
-                base = pack.get("entitlement_base_info") if isinstance(pack.get("entitlement_base_info"), dict) else {}
-                for raw in (base.get("end_time"), pack.get("expire_time")):
-                    moment = _parse_time(raw)
-                    if moment:
-                        ends.append(moment)
-        if ends:
-            info.expires_at = min(ends).strftime("%Y-%m-%d %H:%M")
+        # 真实响应里到期时间在资源包的 entitlement_base_info.end_time（秒级）。
+        # 必须跳过已用完的包，否则会把「每月赠送已用完」的到期日当成最近到期。
+        expires_at, credits = _trae_earliest_expiry(data.get("user_entitlement_pack_list"))
+        if expires_at:
+            info.expires_at = expires_at
+            info.expires_credits = credits
     return info
 
 
@@ -475,7 +539,7 @@ def _fetch_one(account: Account, allow_local_decrypt: bool) -> QuotaInfo:
             detail = "该版本额度接口暂不可用（HTTP 404）"
         if len(detail) > 120:
             detail = detail[:120] + "…"
-        info.reason = detail or type(exc).__name__
+        info.reason = detail or "查询失败，请稍后重试"
     return info
 
 

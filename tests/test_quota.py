@@ -62,6 +62,42 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(credits, 788.28)
         self.assertEqual(quota._earliest_expiry([]), ("", None))
 
+    def test_post_json_retries_once_on_network_glitch(self):
+        """网络抖动自动重试一次，第二次成功就返回正常结果。"""
+        import urllib.error
+        responses = [urllib.error.URLError("connection reset"), _resp({"code": 0})]
+        with mock.patch.object(quota.urllib.request, "urlopen", side_effect=responses) as opener, \
+             mock.patch.object(quota.time, "sleep") as sleeper:
+            data = quota._post_json("https://example.test/api", {}, {})
+        self.assertEqual(data, {"code": 0})
+        self.assertEqual(opener.call_count, 2)
+        sleeper.assert_called_once()
+
+    def test_post_json_network_errors_use_chinese_reason(self):
+        """网络失败不能把 URLError / TimeoutError 类名直接显示给用户。"""
+        import urllib.error
+        for exc, expected in (
+            (TimeoutError("timed out"), "连接超时"),
+            (urllib.error.URLError("connection refused"), "网络连接失败"),
+        ):
+            with mock.patch.object(quota.urllib.request, "urlopen", side_effect=exc) as opener, \
+                 mock.patch.object(quota.time, "sleep"):
+                with self.assertRaises(RuntimeError) as ctx:
+                    quota._post_json("https://example.test/api", {}, {})
+            self.assertIn(expected, str(ctx.exception))
+            self.assertNotIn(type(exc).__name__, str(ctx.exception))
+            self.assertEqual(opener.call_count, 2)
+
+    def test_post_json_http_error_is_not_retried(self):
+        """HTTP 错误（含凭据失效）是确定性失败，不应重试。"""
+        import urllib.error
+        err = urllib.error.HTTPError("https://example.test/api", 401, "Unauthorized", {}, None)
+        with mock.patch.object(quota.urllib.request, "urlopen", side_effect=err) as opener:
+            with self.assertRaises(RuntimeError) as ctx:
+                quota._post_json("https://example.test/api", {}, {})
+        self.assertIn("凭据已失效", str(ctx.exception))
+        self.assertEqual(opener.call_count, 1)
+
 
 class WorkBuddyTests(unittest.TestCase):
     def setUp(self):
@@ -187,6 +223,64 @@ class TraeTests(unittest.TestCase):
         self.assertEqual(info.total, 1800)
         self.assertEqual(info.used, 838.68)
         self.assertEqual(info.expires_at, "2026-11-30 23:59")
+
+    def test_expiry_skips_used_up_packs(self):
+        """已用完的每月赠送（11-30）不能当最近到期；应显示还有余额的 12-17 那批。"""
+        payload = {"total_balance": 1461.32,
+                   "usage_summary": {"consumed_amount": 838.68, "total_amount": 2300},
+                   "user_entitlement_pack_list": [
+                       {"display_desc": "免费", "status": 1,
+                        "entitlement_base_info": {"end_time": 1796054399}},
+                       {"display_desc": "每月登录赠送", "status": 1,
+                        "entitlement_base_info": {
+                            "end_time": 1796054399,
+                            "quota": {"credits_limit": 500},
+                        },
+                        "usage": {"credits_amount": 500}},  # 已用完
+                       {"display_desc": "签到奖励", "status": 1,
+                        "entitlement_base_info": {
+                            "end_time": 1797044811,
+                            "quota": {"credits_limit": 100},
+                        },
+                        "usage": {"credits_amount": 100}},  # 已用完
+                       {"display_desc": "签到奖励", "status": 1,
+                        "entitlement_base_info": {
+                            "end_time": 1797486788,
+                            "quota": {"credits_limit": 100},
+                        },
+                        "usage": {"credits_amount": 38.6844}},  # 剩 61.3156
+                       {"display_desc": "签到奖励", "status": 1,
+                        "entitlement_base_info": {
+                            "end_time": 1797562548,
+                            "quota": {"credits_limit": 100},
+                        }},  # 剩 100
+                   ]}
+        with mock.patch.object(quota, "_post_json", return_value=payload):
+            info = quota._trae(_account("trae", "cn"),
+                               Credential(token="x", fields={"device_id": "d-1"}), quota.QuotaInfo())
+        self.assertTrue(info.ok)
+        self.assertEqual(info.remaining, 1461.32)
+        self.assertEqual(info.expires_at, "2026-12-17 13:53")
+        self.assertAlmostEqual(info.expires_credits, 61.3156, places=4)
+
+    def test_expiry_merges_same_day_packs(self):
+        """同一天到期的多笔余额要合并显示，和 WorkBuddy 的口径一致。"""
+        payload = {"total_balance": 200,
+                   "user_entitlement_pack_list": [
+                       {"entitlement_base_info": {
+                           "end_time": 1797486788,
+                           "quota": {"credits_limit": 100}},
+                        "usage": {"credits_amount": 40}},
+                       {"entitlement_base_info": {
+                           "end_time": 1797486788,
+                           "quota": {"credits_limit": 100}},
+                        "usage": {"credits_amount": 20}},
+                   ]}
+        with mock.patch.object(quota, "_post_json", return_value=payload):
+            info = quota._trae(_account("trae", "cn"),
+                               Credential(token="x"), quota.QuotaInfo())
+        self.assertEqual(info.expires_at, "2026-12-17 13:53")
+        self.assertEqual(info.expires_credits, 140)
 
     def test_unknown_shape_raises(self):
         with mock.patch.object(quota, "_post_json", return_value={"code": 0, "data": {}}):

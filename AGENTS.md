@@ -135,10 +135,12 @@ Trae Global 没有每日签到入口；WorkBuddy Global 定价页写的「每日
   - Qoder：`POST openapi.qoder.com.cn/api/v2/quota/usage`（国际版 `.sh`），剩余 = `userQuota.remaining + addOnQuota.remaining`，总额 = 两者 `total` 之和；`expiresAt=253402214400000` 是「永不过期」占位，不要显示。
 - **不要再复刻 cc-switch 的 WBIPC 握手**。它借 WorkBuddy 主进程的登录身份查计费接口（HMAC 双向证明 + 命名管道），实现复杂且只在客户端运行时可用。实测本项目保险库里的 token 带上面几个头就能直接调通同样接口，数字与 cc-switch 完全一致（1938.28 / 体验版 / 788 分 12-17 到期）。
 - **到期按「日期」合并**：同一天到期的多笔积分要相加（688.28 + 100 = 788），取当天最早一笔的时间；按精确时间戳分组会拆成两行，数量对不上 cc-switch。超远（10 年以上）视为永不过期；`CapacityType==4` 且按天切片的资源跳过。
+- **Trae 的「最近到期」必须跳过已用完的包**：`user_entitlement_pack_list[]` 里每包带 `entitlement_base_info.quota.credits_limit`（总额）和 `usage.credits_amount`（已用）。只取最早 `end_time` 会显示「每月登录赠送 500 分（已用完）11-30 到期」，但实际可用积分是签到奖励、12 月才到期——用户会以为积分明天就全没了。正确做法（`quota._trae_earliest_expiry()`）：算 `limit - used`，只剩余额 > 0 的包参与，按日期合并后取最早那天并带上该批积分数；没额度上限的基础「免费」包跳过；老响应没有 `credits_limit` 时退回最早 `end_time` 但不显示积分数。回归测试：`test_expiry_skips_used_up_packs`、`test_expiry_merges_same_day_packs`。
 - 缓存 5 分钟（`QuotaCache`，进程内），页面「刷新额度」传 `force=1` 跳过；单账号失败降级为 `ok=false` + 明确 `reason`，不影响其它账号。API `/api/quota`，新增能力标记 `quota.overview` 并加入前端 `REQUIRED_CAPS`，避免旧后端 404 时页面无提示。
 - **国际版额度查询的最终决定：按 `UNSUPPORTED_VERSIONS` 跳过，显示中性「未提供活动签到」**。中间曾改成真实查询（Trae Global 走 `api.trae.com`，WorkBuddy Global 用凭据自带 endpoint），实测 WB 无国际网关、Trae Global 返回 404，用户明确要求「别这样报错了」。现在 `_fetch_one()` 直接标记 `no_activity=True` + reason「未提供活动签到」并 return，不解析凭据、不发网络；前端靠 `no_activity` 把套餐列显示灰色提示、其余列显示「—」。各平台函数里的国际网关逻辑保留，日后接口支持时去掉跳过即可。其它版本真实失败仍保留明确 reason。回归测试：`test_global_versions_skip_quota_with_neutral_message`、`test_http_404_on_supported_version_keeps_explicit_reason`、`test_credentials_default_endpoint_only_for_cn`。
 - 额度展示放在「今日概览 → 今日各账号状态」卡片内部（和签到记录同一张表区域），**不要**单独占「账号配置」页的卡片：账号配置页已经有账号表格 + 自动签到 + 登录态探测，再来一张额度卡太挤。前端 `loadOverview()` 负责拉额度并绑定刷新按钮，`LOADERS.accounts` 不再调用 `loadQuota()`。
 - token 是否过期以实际返回为准：同一账号不同时间可能 401，也可能是接口结构没对上而被误判为失败，先看原始响应再下结论。测试用 mock，不依赖真实网络与真实 token。
+- **网络抖动要重试、异常类名不能给用户看**：用户截图曾出现额度表套餐/剩余列直接显示 `URLError` / `TimeoutError` 英文类名（`_post_json()` 里 `raise RuntimeError(type(exc).__name__)` 导致），看着像程序坏了，其实只是偶发网络抖动。现在 `_post_json()` 对 `OSError`（连接失败/DNS/超时）自动重试一次再定性，失败文案固定为中文「网络连接失败，请检查网络后重试」/「连接超时，请稍后重试」；HTTP 4xx（含凭据失效）是确定性失败，**不重试**。`_fetch_one()` 的兜底也从异常类名改为中文「查询失败，请稍后重试」。回归测试：`test_post_json_retries_once_on_network_glitch`、`test_post_json_network_errors_use_chinese_reason`、`test_post_json_http_error_is_not_retried`。
 
 ### 其它容易重犯的
 
