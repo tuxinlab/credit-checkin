@@ -21,6 +21,9 @@ DEFAULTS: Dict[str, Any] = {
     "database": "data/checkin.db",
     "log_file": "logs/checkin.log",
     "retention_days": 180,          # runs/attempt_logs/drift_events 保留天数（0 = 永不清理）
+    # 自建更新源（国内服务器）：在该地址放 latest.json + exe，程序优先读它，
+    # 失败自动回退 GitHub。留空则只走 GitHub。例：https://dl.example.com/credit-checkin
+    "update": {"base_url": ""},
     "platforms": {},
 }
 
@@ -183,6 +186,8 @@ def sample_config() -> Dict[str, Any]:
         "contracts_dir": "contracts",
         "database": "data/checkin.db",
         "log_file": "logs/checkin.log",
+        # 自建更新源（国内服务器），留空则走 GitHub；填了会优先从这里更新
+        "update": {"base_url": ""},
         "platforms": {
             "workbuddy": {
                 "enabled": True,

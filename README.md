@@ -114,6 +114,66 @@ build.bat
 
 > 不会后台静默替换：必须用户点徽章确认。下载限定为本仓库的 Releases 地址并校验文件头，替换前备份旧 exe，失败自动回滚。
 
+#### 国内分发：自建更新源（推荐给访问 GitHub 困难的用户）
+
+GitHub 在国内经常打不开或下载超时。程序支持**优先从你自己的服务器更新**，失败再自动回退 GitHub，国内用户可以做到「下载快、更新也快」。
+
+**服务器目录**（一个静态目录即可，不需要后端）：
+
+```
+/var/www/credit-checkin/
+├── latest.json                 版本清单（程序先读它）
+├── CreditCheckin.exe           固定名（一键更新用）
+└── CreditCheckin-0.1.11.exe    带版本号（手动下载用）
+```
+
+`latest.json` 格式（`scripts/publish_update.py` 会自动生成，不要手写）：
+
+```json
+{
+  "version": "0.1.11",
+  "download_url": "https://dl.example.com/credit-checkin/CreditCheckin-0.1.11.exe",
+  "sha256": "文件哈希，下载后校验完整性",
+  "size": 10779030,
+  "notes": "更新说明，显示在面板上",
+  "published_at": "2026-12-03T15:00:00+08:00"
+}
+```
+
+**怎么开启**（三选一，优先级从高到低）：
+
+1. 环境变量 `CREDIT_CHECKIN_UPDATE_BASE=https://dl.example.com/credit-checkin`
+2. 用户目录 `config.json` 里加 `"update": {"base_url": "https://dl.example.com/credit-checkin"}`
+3. 打包前改 `checkin/updater.py` 的 `UPDATE_BASE_URL` 常量（这样分发给别人时开箱即用）
+
+**每次发版**：
+
+```bash
+# 1. 打包（产物 dist/CreditCheckin.exe）
+build.bat
+
+# 2. 生成清单和两个命名的 exe 到 dist/release/
+python scripts/publish_update.py \
+  --base-url https://dl.example.com/credit-checkin \
+  --notes "这次改了什么"
+
+# 3. 上传（按你的实际路径改）
+rsync -av --delete dist/release/ user@your-server:/var/www/credit-checkin/
+```
+
+**nginx 配置要点**：`latest.json` 必须禁缓存，否则用户永远读到旧清单。
+
+```nginx
+location = /credit-checkin/latest.json {
+    add_header Cache-Control "no-store";
+}
+location /credit-checkin/ {
+    alias /var/www/credit-checkin/;
+}
+```
+
+**安全约束**（程序内置，不需要你配）：只接受 https、下载地址必须与 `base_url` 同域（防止清单被篡改后指向别处）、清单带 sha256 时下载后校验，不匹配直接中止。
+
 ### 开发者 / 源码运行
 
 下面是拉取源码后的用法。

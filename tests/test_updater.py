@@ -32,6 +32,10 @@ class VersionCompareTests(unittest.TestCase):
 class FetchTests(unittest.TestCase):
     def setUp(self):
         clear_cache()
+        # 隔离真实 config.json：默认没有自建源，避免测试误连网络
+        self._base = mock.patch.object(updater, "_load_base_url", return_value="")
+        self._base.start()
+        self.addCleanup(self._base.stop)
 
     def tearDown(self):
         clear_cache()
@@ -111,6 +115,60 @@ class FetchTests(unittest.TestCase):
             info = check_update(force=True)
         self.assertIn("未配置", info.error)
 
+    @staticmethod
+    def _manifest(**over) -> bytes:
+        data = {
+            "version": "9.9.9",
+            "download_url": "https://dl.example.com/cc/CreditCheckin-9.9.9.exe",
+            "sha256": "a" * 64,
+            "size": 123,
+            "notes": "自建源说明",
+        }
+        data.update(over)
+        return json.dumps(data).encode("utf-8")
+
+    def test_manifest_is_preferred_over_github(self):
+        """配了自建源就先读 latest.json，不再请求 GitHub。"""
+        calls = []
+
+        def fake(req, timeout=None):
+            calls.append(req.full_url if hasattr(req, "full_url") else str(req))
+            return self._make_resp(self._manifest())
+
+        with mock.patch.object(updater, "_configured", return_value=True), \
+             mock.patch.object(updater, "_load_base_url", return_value="https://dl.example.com/cc"), \
+             mock.patch.object(updater.urllib.request, "urlopen", side_effect=fake):
+            info = check_update(force=True)
+        self.assertTrue(info.has_update)
+        self.assertEqual(info.latest, "9.9.9")
+        self.assertEqual(info.sha256, "a" * 64)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].endswith("/latest.json"))
+
+    def test_manifest_failure_falls_back_to_github(self):
+        """自建源挂了要静默回退 GitHub，不能因此完全失去更新能力。"""
+        def fake(req, timeout=None):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("latest.json"):
+                raise OSError("mirror down")
+            return self._make_resp(self._atom("v9.9.9"))
+
+        with mock.patch.object(updater, "_configured", return_value=True), \
+             mock.patch.object(updater, "_load_base_url", return_value="https://dl.example.com/cc"), \
+             mock.patch.object(updater.urllib.request, "urlopen", side_effect=fake):
+            info = check_update(force=True)
+        self.assertTrue(info.has_update)
+        self.assertFalse(info.error)
+
+    def test_manifest_rejects_foreign_download_url(self):
+        """latest.json 被篡改指向外域时必须拒绝，防止更新被劫持。"""
+        with mock.patch.object(updater, "_load_base_url", return_value="https://dl.example.com/cc"), \
+             mock.patch.object(updater.urllib.request, "urlopen",
+                               return_value=self._make_resp(self._manifest(
+                                   download_url="https://evil.example.com/x.exe"))):
+            with self.assertRaises(ValueError):
+                updater._fetch_manifest()
+
     def test_cache_avoids_repeated_requests(self):
         fake = UpdateInfo(current="0.1.0", latest="0.1.0", checked_at=1e18)
         with mock.patch.object(updater, "_fetch", return_value=fake) as m:
@@ -159,6 +217,27 @@ class ApplyUpdateTests(unittest.TestCase):
                                return_value=self._resp(b"<html>not a program</html>")):
             with self.assertRaises(RuntimeError):
                 download_update(self._info(url), self.tmp)
+        self.assertFalse((self.tmp / "CreditCheckin.new.exe").exists())
+
+    def test_rejects_http_download_url(self):
+        """http 明文下载可被中间人替换，即使域名正确也要拒绝。"""
+        with mock.patch.object(updater, "_load_base_url", return_value="https://dl.example.com/cc"):
+            self.assertFalse(updater._is_allowed_download(
+                "http://dl.example.com/cc/CreditCheckin.exe"))
+            self.assertTrue(updater._is_allowed_download(
+                "https://dl.example.com/cc/CreditCheckin.exe"))
+
+    def test_sha256_mismatch_is_rejected(self):
+        """自建源带 sha256 时，内容不符必须中止，不能装到用户机器上。"""
+        url = "https://dl.example.com/cc/CreditCheckin-9.9.9.exe"
+        info = self._info(url)
+        info.sha256 = "0" * 64
+        with mock.patch.object(updater, "_load_base_url", return_value="https://dl.example.com/cc"), \
+             mock.patch.object(updater.urllib.request, "urlopen",
+                               return_value=self._resp(b"MZ" + b"\x00" * 128)):
+            with self.assertRaises(RuntimeError) as ctx:
+                download_update(info, self.tmp)
+        self.assertIn("sha256", str(ctx.exception))
         self.assertFalse((self.tmp / "CreditCheckin.new.exe").exists())
 
     def test_downloads_valid_pe(self):

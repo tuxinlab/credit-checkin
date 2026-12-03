@@ -3,12 +3,15 @@
 设计原则：
 - **检查静默、替换需用户确认**：检查失败不影响签到；替换必须由用户点击确认，
   绝不后台静默替换（开源工具静默执行下载文件风险高、易被杀毒误报）。
-- **只从本仓库下载**：下载地址必须属于 ``GITHUB_REPO`` 的 releases，防止被劫持。
+- **只从可信源下载**：优先自建更新源（国内服务器，见 ``UPDATE_BASE_URL``），
+  失败自动回退 GitHub；下载地址必须属于自建源同域或本仓库 releases，防止被劫持。
+  自建源的 ``latest.json`` 可带 sha256，下载后校验完整性。
 - **可回滚**：替换前备份旧 exe，失败时还原。
 - **缓存结果**：面板轮询时不会每次都请求 GitHub（默认 1 小时）。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -33,6 +36,12 @@ RELEASES_API = "https://api.github.com/repos/{repo}/releases/latest"
 CHECK_INTERVAL_SECONDS = 3600  # 缓存 1 小时
 HTTP_TIMEOUT = 6
 
+# ---- 自建更新源（国内服务器，可选）----
+# 在该地址下放 latest.json 和 exe，程序会优先读它，失败再回退 GitHub。
+# 读取优先级：环境变量 CREDIT_CHECKIN_UPDATE_BASE > 配置 update.base_url > 本常量。
+UPDATE_BASE_URL = "https://tuxinlab.cn/credit-checkin"
+MANIFEST_NAME = "latest.json"
+
 
 @dataclass
 class UpdateInfo:
@@ -44,6 +53,8 @@ class UpdateInfo:
     notes: str = ""
     checked_at: float = 0.0
     error: str = ""
+    sha256: str = ""      # 自建源提供时用于完整性校验
+    size: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -64,6 +75,30 @@ def _configured() -> bool:
     return bool(GITHUB_REPO) and "/" in GITHUB_REPO
 
 
+def _load_base_url() -> str:
+    """自建更新源地址（去掉尾部斜杠）；没配置返回空串。
+
+    优先级：环境变量 > 用户目录 config.json 的 ``update.base_url`` > 模块常量。
+    这样换服务器不用重新发版，改配置即可。
+    """
+    url = (os.environ.get("CREDIT_CHECKIN_UPDATE_BASE") or "").strip()
+    if not url:
+        try:
+            from .paths import config_path
+
+            cfg_file = config_path()
+            if cfg_file.is_file():
+                data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                section = data.get("update") if isinstance(data, dict) else None
+                if isinstance(section, dict):
+                    url = str(section.get("base_url") or "").strip()
+        except Exception:
+            url = ""
+    if not url:
+        url = UPDATE_BASE_URL
+    return url.rstrip("/")
+
+
 def _version_key(value: str) -> tuple:
     """把版本号转成可比较的元组：'0.1.2' -> (0, 1, 2)。非数字段按 0 处理。"""
     parts = re.findall(r"\d+", str(value or ""))
@@ -81,6 +116,44 @@ def _pick_asset(release: Dict[str, Any]) -> str:
         if name.endswith(".exe"):
             return str(asset.get("browser_download_url", "") or "")
     return str(release.get("html_url", "") or "")
+
+
+def _fetch_manifest() -> UpdateInfo:
+    """从自建源 ``latest.json`` 读版本信息（国内服务器，不受 GitHub 访问限制）。
+
+    期望格式::
+
+        {"version": "0.1.11", "download_url": "https://dl.example.com/cc/CreditCheckin-0.1.11.exe",
+         "sha256": "...", "size": 10779030, "notes": "...", "release_url": "..."}
+    """
+    base = _load_base_url()
+    if not base:
+        raise ValueError("未配置自建更新源")
+    url = f"{base}/{MANIFEST_NAME}"
+    req = urllib.request.Request(
+        url, headers={"Cache-Control": "no-cache",
+                      "User-Agent": "credit-checkin-updater"})
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("latest.json 不是对象")
+    info = UpdateInfo(current=__version__, checked_at=time.time())
+    info.latest = str(data.get("version") or "").lstrip("v")
+    if not info.latest:
+        raise ValueError("latest.json 缺少 version")
+    info.download_url = str(data.get("download_url") or "")
+    info.sha256 = str(data.get("sha256") or "").strip().lower()
+    try:
+        info.size = int(data.get("size") or 0)
+    except (TypeError, ValueError):
+        info.size = 0
+    info.notes = str(data.get("notes") or "")
+    info.release_url = str(data.get("release_url") or info.download_url)
+    if info.download_url and not _is_allowed_download(info.download_url):
+        raise ValueError("latest.json 的下载地址不在信任范围内")
+    info.has_update = _is_newer(info.latest, __version__)
+    return info
 
 
 def _fetch_atom() -> UpdateInfo:
@@ -134,12 +207,18 @@ def _fetch_api() -> UpdateInfo:
 
 
 def _fetch() -> UpdateInfo:
+    """按「自建源 → GitHub atom → GitHub API」顺序尝试，都失败则静默降级。"""
     info = UpdateInfo(current=__version__, checked_at=time.time())
-    if not _configured():
-        info.error = "未配置 GitHub 仓库地址"
+    sources = []
+    if _load_base_url():
+        sources.append(("mirror", _fetch_manifest))
+    if _configured():
+        sources.extend((("atom", _fetch_atom), ("api", _fetch_api)))
+    if not sources:
+        info.error = "未配置更新源"
         return info
     errors = []
-    for name, fetcher in (("atom", _fetch_atom), ("api", _fetch_api)):
+    for name, fetcher in sources:
         try:
             return fetcher()
         except Exception as exc:  # 网络/限流/解析失败：换下一个，都失败则静默降级
@@ -197,8 +276,16 @@ def download_progress() -> Dict[str, Any]:
 
 
 def _is_allowed_download(url: str) -> bool:
-    """只接受本仓库 releases 的下载地址，避免更新被指向任意地址。"""
-    return url.startswith(f"https://github.com/{GITHUB_REPO}/releases/download/")
+    """只接受自建源同域或本仓库 releases 的地址，避免更新被指向任意地址。
+
+    强制 https：http 明文下载可被中间人替换，即使域名对也不能用。
+    """
+    if not url.startswith("https://"):
+        return False
+    if url.startswith(f"https://github.com/{GITHUB_REPO}/releases/download/"):
+        return True
+    base = _load_base_url()
+    return bool(base) and url.startswith(base + "/")
 
 
 def _download_candidates(info: "UpdateInfo") -> list:
@@ -209,10 +296,14 @@ def _download_candidates(info: "UpdateInfo") -> list:
     避免发版时漏传某个名字导致一键更新直接失败。
     """
     base = info.download_url
+    if not base:
+        return []
     out = [base]
-    if base.endswith("/CreditCheckin.exe"):
-        prefix = base[: -len("CreditCheckin.exe")]
-        out.append(f"{prefix}CreditCheckin-{info.latest}.exe")
+    folder, _, name = base.rpartition("/")
+    if name == "CreditCheckin.exe":
+        out.append(f"{folder}/CreditCheckin-{info.latest}.exe")
+    elif re.fullmatch(r"CreditCheckin-[\d.]+\.exe", name):
+        out.append(f"{folder}/CreditCheckin.exe")
     return list(dict.fromkeys(out))
 
 
@@ -277,6 +368,12 @@ def download_update(info: "UpdateInfo", dest_dir: Path) -> Path:
     if magic != b"MZ":  # 必须在关闭句柄后删除，否则 Windows 下报占用
         tmp.unlink(missing_ok=True)
         raise RuntimeError("下载内容不是有效的 Windows 程序，已中止")
+    # 自建源带 sha256 时做完整性校验：防止传输截断或被替换
+    if info.sha256:
+        actual = hashlib.sha256(tmp.read_bytes()).hexdigest()
+        if actual != info.sha256:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("下载文件校验失败（sha256 不匹配），已中止")
     tmp.replace(final)
     return final
 

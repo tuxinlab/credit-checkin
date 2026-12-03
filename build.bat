@@ -41,6 +41,7 @@ echo [2/3] Building exe (this may take a few minutes)...
   --onefile ^
   --noconsole ^
   --name "CreditCheckin" ^
+  --icon "assets\app.ico" ^
   --add-data "contracts;contracts" ^
   --add-data "web;web" ^
   --hidden-import checkin.web ^
