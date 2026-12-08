@@ -240,6 +240,70 @@ class ApplyUpdateTests(unittest.TestCase):
         self.assertIn("sha256", str(ctx.exception))
         self.assertFalse((self.tmp / "CreditCheckin.new.exe").exists())
 
+    def test_download_retries_with_range_on_interruption(self):
+        """TLS 中断后重试要带 Range 续传，不能每次从 0 重下 10MB。"""
+        import ssl
+
+        dest = self.tmp / "part.download"
+        ranges = []
+
+        first = mock.MagicMock()
+        first.status = 200
+        first.headers = {"Content-Length": "1000"}
+        first.read.side_effect = [b"MZ" + b"\x00" * 98,
+                                  ssl.SSLError("UNEXPECTED_EOF_WHILE_READING")]
+        first.__enter__ = lambda s: s
+        first.__exit__ = lambda s, *a: None
+
+        second = mock.MagicMock()
+        second.status = 206
+        second.headers = {"Content-Length": "900"}
+        second.read.side_effect = [b"\x00" * 900, b""]
+        second.__enter__ = lambda s: s
+        second.__exit__ = lambda s, *a: None
+
+        def fake_urlopen(req, timeout=None):
+            ranges.append(req.headers.get("Range"))
+            return first if len(ranges) == 1 else second
+
+        with mock.patch.object(updater.urllib.request, "urlopen", side_effect=fake_urlopen), \
+             mock.patch.object(updater.time, "sleep"):
+            total = updater._fetch_to_file(
+                "https://dl.example.com/cc/CreditCheckin.exe", dest)
+        self.assertEqual(total, 1000)
+        self.assertEqual(dest.stat().st_size, 1000)
+        self.assertIsNone(ranges[0])
+        self.assertEqual(ranges[1], "bytes=100-")
+
+    def test_download_failure_message_is_chinese(self):
+        """SSL/EOF 这类底层错误不能原样甩给用户。"""
+        import ssl
+
+        with mock.patch.object(updater.urllib.request, "urlopen",
+                               side_effect=ssl.SSLError("UNEXPECTED_EOF_WHILE_READING")), \
+             mock.patch.object(updater.time, "sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                updater._fetch_to_file(
+                    "https://dl.example.com/cc/CreditCheckin.exe",
+                    self.tmp / "broken.download")
+        message = str(ctx.exception)
+        self.assertIn("下载中断", message)
+        self.assertNotIn("SSL", message)
+
+    def test_truncated_download_rejected_by_declared_size(self):
+        """截断的 exe 能过 MZ 头检查，但必须被清单 size 拦住。"""
+        url = "https://dl.example.com/cc/CreditCheckin-9.9.9.exe"
+        info = self._info(url)
+        info.size = 1000
+        with mock.patch.object(updater, "_load_base_url",
+                               return_value="https://dl.example.com/cc"), \
+             mock.patch.object(updater.urllib.request, "urlopen",
+                               return_value=self._resp(b"MZ" + b"\x00" * 100)):
+            with self.assertRaises(RuntimeError) as ctx:
+                download_update(info, self.tmp)
+        self.assertIn("下载不完整", str(ctx.exception))
+        self.assertFalse((self.tmp / "CreditCheckin.new.exe").exists())
+
     def test_downloads_valid_pe(self):
         url = f"https://github.com/{updater.GITHUB_REPO}/releases/download/v9.9.9/CreditCheckin.exe"
         with mock.patch.object(updater.urllib.request, "urlopen",

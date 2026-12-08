@@ -307,35 +307,80 @@ def _download_candidates(info: "UpdateInfo") -> list:
     return list(dict.fromkeys(out))
 
 
-def _fetch_to_file(url: str, dest: Path) -> int:
-    """把 url 下载到 dest（同时上报进度），返回字节数。"""
-    downloaded = 0
+def _friendly_network_error(exc: BaseException) -> str:
+    """把底层网络异常翻译成用户看得懂的中文。
+
+    ``[SSL: UNEXPECTED_EOF_WHILE_READING]`` 这类错误直接显示给用户毫无意义，
+    而且会让人以为程序坏了——实际多半是代理/弱网把 TLS 连接掐断了。
+    """
+    text = str(exc).lower()
+    if "ssl" in text or "eof" in text or "unexpected_eof" in text:
+        return "下载中断（网络不稳定或被代理干扰），请重试（会接着已下载的部分继续）"
+    if "timed out" in text or "timeout" in text:
+        return "下载超时，请检查网络后重试"
+    if "getaddrinfo" in text or "name or service" in text or "nodename" in text:
+        return "无法连接更新服务器，请检查网络"
+    return "下载失败，请检查网络后重试"
+
+
+def _fetch_once(url: str, dest: Path) -> int:
+    """单次下载，支持从已写入的部分续传（Range），返回累计字节数。"""
+    have = dest.stat().st_size if dest.exists() else 0
+    headers = {"User-Agent": "credit-checkin-updater"}
+    if have:
+        headers["Range"] = f"bytes={have}-"
+    req = urllib.request.Request(url, headers=headers)
     started = time.time()
-    req = urllib.request.Request(url, headers={"User-Agent": "credit-checkin-updater"})
     # 连接超时 30 秒；同时限制总耗时，避免网络极差时无限挂起、界面永远卡在「下载中」
     with urllib.request.urlopen(req, timeout=30) as resp:
+        status = getattr(resp, "status", 200)
+        if have and status != 206:  # 服务端不支持续传，只能从头写
+            have = 0
         try:
             declared = int(resp.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):
             declared = 0  # GitHub 走 302 跳转，个别情况下拿不到总长度
-        _set_progress(phase="downloading", downloaded=0, total=declared, error="")
-        with dest.open("wb") as fh:
+        total = declared + have if status == 206 else declared
+        _set_progress(phase="downloading", downloaded=have, total=total, error="")
+        with dest.open("ab" if have else "wb") as fh:
             while True:
                 if time.time() - started > DOWNLOAD_DEADLINE:
-                    fh.close()
-                    dest.unlink(missing_ok=True)
+                    # 保留已写入部分：下次调用会带 Range 续传
                     raise RuntimeError("下载超时（网络过慢），请稍后重试")
                 chunk = resp.read(64 * 1024)
                 if not chunk:
                     break
-                downloaded += len(chunk)
-                if downloaded > MAX_DOWNLOAD_BYTES:
+                have += len(chunk)
+                if have > MAX_DOWNLOAD_BYTES:
                     fh.close()
                     dest.unlink(missing_ok=True)
                     raise RuntimeError("下载文件异常偏大，已中止")
                 fh.write(chunk)
-                _set_progress(downloaded=downloaded)
-    return downloaded
+                _set_progress(downloaded=have)
+    return have
+
+
+def _fetch_to_file(url: str, dest: Path, retries: int = 3) -> int:
+    """下载到 dest，网络中断自动重试并续传；返回最终字节数。
+
+    弱网（尤其开着代理）下 TLS 可能在传输中途被掐断，表现为
+    ``UNEXPECTED_EOF_WHILE_READING``。这类中断是可恢复的：已写入部分保留，
+    下次带 Range 从断点继续，不用从头再下 10MB。
+    """
+    last: BaseException | None = None
+    for attempt in range(retries):
+        try:
+            return _fetch_once(url, dest)
+        except urllib.error.HTTPError:
+            raise  # 404 交给上层切候选；其它 HTTP 错误重试也没用
+        except Exception as exc:  # noqa: BLE001 - 网络类异常都按可重试处理
+            last = exc
+            if attempt < retries - 1:
+                _set_progress(error=f"网络中断，正在重试（{attempt + 2}/{retries}）…")
+                time.sleep(1.0 + attempt)
+                continue
+            raise RuntimeError(_friendly_network_error(exc)) from None
+    raise RuntimeError(_friendly_network_error(last if last else RuntimeError("下载失败")))
 
 
 def download_update(info: "UpdateInfo", dest_dir: Path) -> Path:
@@ -368,6 +413,13 @@ def download_update(info: "UpdateInfo", dest_dir: Path) -> Path:
     if magic != b"MZ":  # 必须在关闭句柄后删除，否则 Windows 下报占用
         tmp.unlink(missing_ok=True)
         raise RuntimeError("下载内容不是有效的 Windows 程序，已中止")
+    # 清单声明了大小时必须严格一致：截断的 exe 能通过 MZ 头检查，
+    # 但启动时会报「Could not load PyInstaller's embedded PKG archive」。
+    if info.size:
+        actual_size = tmp.stat().st_size
+        if actual_size != info.size:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"下载不完整（{actual_size}/{info.size} 字节），请重试")
     # 自建源带 sha256 时做完整性校验：防止传输截断或被替换
     if info.sha256:
         actual = hashlib.sha256(tmp.read_bytes()).hexdigest()
