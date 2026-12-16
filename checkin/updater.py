@@ -3,9 +3,10 @@
 设计原则：
 - **检查静默、替换需用户确认**：检查失败不影响签到；替换必须由用户点击确认，
   绝不后台静默替换（开源工具静默执行下载文件风险高、易被杀毒误报）。
-- **只从可信源下载**：优先自建更新源（国内服务器，见 ``UPDATE_BASE_URL``），
-  失败自动回退 GitHub；下载地址必须属于自建源同域或本仓库 releases，防止被劫持。
-  自建源的 ``latest.json`` 可带 sha256，下载后校验完整性。
+- **只从可信源下载**：更新检查优先 GitHub，连不上回退自建更新源
+  （国内服务器，见 ``UPDATE_BASE_URL``）；GitHub 下载失败时也切自建源同版本镜像。
+  下载地址必须属于本仓库 releases 或自建源同域，防止被劫持。
+  自建源的 ``latest.json`` 可带 size/sha256，下载后校验完整性。
 - **可回滚**：替换前备份旧 exe，失败时还原。
 - **缓存结果**：面板轮询时不会每次都请求 GitHub（默认 1 小时）。
 """
@@ -37,7 +38,7 @@ CHECK_INTERVAL_SECONDS = 3600  # 缓存 1 小时
 HTTP_TIMEOUT = 6
 
 # ---- 自建更新源（国内服务器，可选）----
-# 在该地址下放 latest.json 和 exe，程序会优先读它，失败再回退 GitHub。
+# 在该地址下放 latest.json 和 exe；GitHub 连不上时才读它，GitHub 下载失败时也用它兜底。
 # 读取优先级：环境变量 CREDIT_CHECKIN_UPDATE_BASE > 配置 update.base_url > 本常量。
 UPDATE_BASE_URL = "https://tuxinlab.cn/credit-checkin"
 MANIFEST_NAME = "latest.json"
@@ -207,13 +208,18 @@ def _fetch_api() -> UpdateInfo:
 
 
 def _fetch() -> UpdateInfo:
-    """按「自建源 → GitHub atom → GitHub API」顺序尝试，都失败则静默降级。"""
+    """按「GitHub atom → GitHub API → 自建源」顺序尝试，都失败则静默降级。
+
+    能连 GitHub 的用户优先走 GitHub（官方 Release）；连不上的才回退到
+    国内自建源 latest.json。下载阶段 GitHub 失败时，download_update()
+    还会用自建源做同版本镜像兜底。
+    """
     info = UpdateInfo(current=__version__, checked_at=time.time())
     sources = []
-    if _load_base_url():
-        sources.append(("mirror", _fetch_manifest))
     if _configured():
         sources.extend((("atom", _fetch_atom), ("api", _fetch_api)))
+    if _load_base_url():
+        sources.append(("mirror", _fetch_manifest))
     if not sources:
         info.error = "未配置更新源"
         return info
@@ -307,6 +313,26 @@ def _download_candidates(info: "UpdateInfo") -> list:
     return list(dict.fromkeys(out))
 
 
+def _resolve_mirror(info: "UpdateInfo") -> Optional["UpdateInfo"]:
+    """GitHub 下载失败时的国内镜像兜底。
+
+    读自建源 latest.json，只有版本与本次目标完全一致才用——否则可能把旧包
+    当成新版装给用户。已经在用自建源时返回 None，避免重复尝试。
+    """
+    base = _load_base_url()
+    if not base or not info.download_url:
+        return None
+    if info.download_url.startswith(base + "/"):
+        return None
+    try:
+        mirror = _fetch_manifest()
+    except Exception:
+        return None
+    if mirror.latest != info.latest or not mirror.download_url:
+        return None
+    return mirror
+
+
 def _friendly_network_error(exc: BaseException) -> str:
     """把底层网络异常翻译成用户看得懂的中文。
 
@@ -396,16 +422,31 @@ def download_update(info: "UpdateInfo", dest_dir: Path) -> Path:
     tmp = dest_dir / f"CreditCheckin-{int(time.time() * 1000)}.download"
     final = dest_dir / "CreditCheckin.new.exe"
 
-    for candidate in _download_candidates(info):
-        try:
-            _fetch_to_file(candidate, tmp)
-            break
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:  # 换另一种附件命名再试
+    source_info = info
+    errors: list = []
+
+    def _attempt(candidates: list) -> bool:
+        """依次尝试候选地址；切换源前删除半截文件，避免不同源的数据混写。"""
+        for candidate in candidates:
+            try:
+                _fetch_to_file(candidate, tmp)
+                return True
+            except Exception as exc:  # noqa: BLE001 - 换下一个候选 / 换镜像
+                errors.append(str(exc) or type(exc).__name__)
+                tmp.unlink(missing_ok=True)
                 continue
-            raise
-    else:
-        raise RuntimeError("下载失败：发布页找不到 exe 附件")
+        return False
+
+    ok = _attempt(_download_candidates(info))
+    if not ok:
+        mirror = _resolve_mirror(info)
+        if mirror is not None:
+            _set_progress(phase="downloading", downloaded=0, total=0,
+                          error="GitHub 下载失败，切换国内镜像…")
+            source_info = mirror
+            ok = _attempt(_download_candidates(mirror))
+    if not ok:
+        raise RuntimeError(errors[-1] if errors else "下载失败：发布页找不到 exe 附件")
 
     _set_progress(phase="verifying")
     with tmp.open("rb") as fh:
@@ -415,15 +456,15 @@ def download_update(info: "UpdateInfo", dest_dir: Path) -> Path:
         raise RuntimeError("下载内容不是有效的 Windows 程序，已中止")
     # 清单声明了大小时必须严格一致：截断的 exe 能通过 MZ 头检查，
     # 但启动时会报「Could not load PyInstaller's embedded PKG archive」。
-    if info.size:
+    if source_info.size:
         actual_size = tmp.stat().st_size
-        if actual_size != info.size:
+        if actual_size != source_info.size:
             tmp.unlink(missing_ok=True)
-            raise RuntimeError(f"下载不完整（{actual_size}/{info.size} 字节），请重试")
-    # 自建源带 sha256 时做完整性校验：防止传输截断或被替换
-    if info.sha256:
+            raise RuntimeError(f"下载不完整（{actual_size}/{source_info.size} 字节），请重试")
+    # 清单带 sha256 时做完整性校验：防止传输截断或被替换
+    if source_info.sha256:
         actual = hashlib.sha256(tmp.read_bytes()).hexdigest()
-        if actual != info.sha256:
+        if actual != source_info.sha256:
             tmp.unlink(missing_ok=True)
             raise RuntimeError("下载文件校验失败（sha256 不匹配），已中止")
     tmp.replace(final)

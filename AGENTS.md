@@ -71,15 +71,16 @@
 
 #### 自建更新源（国内服务器）：优先级、白名单与缓存
 
-GitHub 在国内经常不可达，程序支持优先读自建 `latest.json`，失败静默回退 GitHub。相关实现都在 `updater.py`：
+GitHub 在国内经常不可达。**优先走 GitHub（能连上的用户用官方 Release）；连不上才静默回退自建源**。相关实现都在 `updater.py`：
 
-- **源优先级**：`_fetch()` 的顺序是 `mirror → atom → api`。`_load_base_url()` 的取值优先级是 `环境变量 CREDIT_CHECKIN_UPDATE_BASE > 用户目录 config.json 的 update.base_url > 模块常量 UPDATE_BASE_URL`。这样换服务器不用重新发版。
+- **源优先级**：`_fetch()` 的顺序是 `atom → api → mirror`。`_load_base_url()` 的取值优先级是 `环境变量 CREDIT_CHECKIN_UPDATE_BASE > 用户目录 config.json 的 update.base_url > 模块常量 UPDATE_BASE_URL`。这样换服务器不用重新发版。
+- **下载镜像兜底**：GitHub 能读到版本但下载失败（网络差/代理干扰）时，`download_update()` 调 `_resolve_mirror()` 读自建源 `latest.json`，**只有 version 与目标完全一致才用**（否则可能把旧包当新版装给用户），并用镜像清单的 `size`/`sha256` 校验。切源前要删掉半截 tmp，避免两个源的数据混写。
 - **白名单必须收紧**：`_is_allowed_download()` 只接受 `https`，且地址要么属于 `https://github.com/{GITHUB_REPO}/releases/download/`，要么与 `base_url` 同域。**不要为了省事放成"任意 http"**——清单被篡改就能把用户导向任意 exe。
-- **完整性**：`latest.json` 带 `sha256` 时，`download_update()` 在 PE 头校验后再比对哈希，不符直接删除并中止。`size` 只用于展示，不做强制校验（避免 CDN 压缩/分块导致误判）。
+- **完整性**：清单声明 `size` 时必须与下载字节数一致（截断包能过 MZ 头检查，但启动时会报「Could not load PyInstaller's embedded PKG archive」）；带 `sha256` 时再比对哈希，不符直接删除并中止。
 - **发布脚本** `scripts/publish_update.py`：生成 `latest.json` + 固定名 + 带版本号两个 exe，默认输出 `dist/release/`，`--dest` 可直接复制到挂载目录。不要手写 latest.json，哈希容易算错。
 - **nginx 必须给 latest.json 禁缓存**（`Cache-Control: no-store`）。否则 CDN/浏览器缓存住旧清单，用户永远看不到新版本，而且极难排查。
-- 回退逻辑要保住：自建源挂了必须还能走 GitHub，不能因为配置了镜像就丢掉 GitHub 兜底。
-- 回归测试：`test_manifest_is_preferred_over_github`、`test_manifest_failure_falls_back_to_github`、`test_manifest_rejects_foreign_download_url`、`test_rejects_http_download_url`、`test_sha256_mismatch_is_rejected`。
+- **两条路都要保住**：GitHub 挂了要有自建源兜底；自建源挂了也不能丢掉 GitHub 兜底。
+- 回归测试：`test_github_preferred_over_mirror`、`test_github_failure_falls_back_to_mirror`、`test_download_falls_back_to_mirror_on_github_failure`、`test_mirror_skipped_when_version_mismatch`、`test_manifest_rejects_foreign_download_url`、`test_rejects_http_download_url`、`test_sha256_mismatch_is_rejected`。
 
 ### 打包成 exe：路径与计划任务的特殊处理
 

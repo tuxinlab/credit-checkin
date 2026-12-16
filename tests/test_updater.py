@@ -127,30 +127,14 @@ class FetchTests(unittest.TestCase):
         data.update(over)
         return json.dumps(data).encode("utf-8")
 
-    def test_manifest_is_preferred_over_github(self):
-        """配了自建源就先读 latest.json，不再请求 GitHub。"""
+    def test_github_preferred_over_mirror(self):
+        """能连 GitHub 就先走 GitHub，不请求自建源的 latest.json。"""
         calls = []
 
         def fake(req, timeout=None):
             calls.append(req.full_url if hasattr(req, "full_url") else str(req))
-            return self._make_resp(self._manifest())
-
-        with mock.patch.object(updater, "_configured", return_value=True), \
-             mock.patch.object(updater, "_load_base_url", return_value="https://dl.example.com/cc"), \
-             mock.patch.object(updater.urllib.request, "urlopen", side_effect=fake):
-            info = check_update(force=True)
-        self.assertTrue(info.has_update)
-        self.assertEqual(info.latest, "9.9.9")
-        self.assertEqual(info.sha256, "a" * 64)
-        self.assertEqual(len(calls), 1)
-        self.assertTrue(calls[0].endswith("/latest.json"))
-
-    def test_manifest_failure_falls_back_to_github(self):
-        """自建源挂了要静默回退 GitHub，不能因此完全失去更新能力。"""
-        def fake(req, timeout=None):
-            url = req.full_url if hasattr(req, "full_url") else str(req)
-            if url.endswith("latest.json"):
-                raise OSError("mirror down")
+            if "latest.json" in calls[-1]:
+                return self._make_resp(self._manifest())  # 不应被调用
             return self._make_resp(self._atom("v9.9.9"))
 
         with mock.patch.object(updater, "_configured", return_value=True), \
@@ -158,6 +142,26 @@ class FetchTests(unittest.TestCase):
              mock.patch.object(updater.urllib.request, "urlopen", side_effect=fake):
             info = check_update(force=True)
         self.assertTrue(info.has_update)
+        self.assertEqual(info.latest, "9.9.9")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("releases.atom", calls[0])
+        self.assertIn("github.com", info.download_url)
+
+    def test_github_failure_falls_back_to_mirror(self):
+        """连不上 GitHub（无网络环境）时静默回退到自建源 latest.json。"""
+        def fake(req, timeout=None):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("latest.json"):
+                return self._make_resp(self._manifest())
+            raise OSError("github blocked")
+
+        with mock.patch.object(updater, "_configured", return_value=True), \
+             mock.patch.object(updater, "_load_base_url", return_value="https://dl.example.com/cc"), \
+             mock.patch.object(updater.urllib.request, "urlopen", side_effect=fake):
+            info = check_update(force=True)
+        self.assertTrue(info.has_update)
+        self.assertEqual(info.latest, "9.9.9")
+        self.assertIn("dl.example.com", info.download_url)
         self.assertFalse(info.error)
 
     def test_manifest_rejects_foreign_download_url(self):
@@ -303,6 +307,62 @@ class ApplyUpdateTests(unittest.TestCase):
                 download_update(info, self.tmp)
         self.assertIn("下载不完整", str(ctx.exception))
         self.assertFalse((self.tmp / "CreditCheckin.new.exe").exists())
+
+    def test_download_falls_back_to_mirror_on_github_failure(self):
+        """GitHub 连不上/下载失败时，自动改用自建源的同版本镜像。"""
+        import hashlib
+
+        gh_url = (f"https://github.com/{updater.GITHUB_REPO}"
+                  f"/releases/download/v9.9.9/CreditCheckin.exe")
+        info = self._info(gh_url)
+        payload = b"MZ" + b"\x00" * 64
+        mirror = UpdateInfo(
+            current="0.1.0", latest="9.9.9", has_update=True,
+            download_url="https://dl.example.com/cc/CreditCheckin-9.9.9.exe",
+            sha256=hashlib.sha256(payload).hexdigest(), size=len(payload))
+        calls = []
+
+        def fake(req, timeout=None):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            calls.append(url)
+            if "github.com" in url:
+                raise OSError("github blocked")
+            return self._resp(payload)
+
+        with mock.patch.object(updater, "_load_base_url",
+                               return_value="https://dl.example.com/cc"), \
+             mock.patch.object(updater, "_fetch_manifest", return_value=mirror), \
+             mock.patch.object(updater.urllib.request, "urlopen", side_effect=fake), \
+             mock.patch.object(updater.time, "sleep"):
+            out = download_update(info, self.tmp)
+        self.assertTrue(out.is_file())
+        self.assertTrue(any("dl.example.com" in c for c in calls))
+
+    def test_mirror_skipped_when_version_mismatch(self):
+        """自建源版本与目标不一致时不能兜底，否则会把旧包装成新版。"""
+        gh_url = (f"https://github.com/{updater.GITHUB_REPO}"
+                  f"/releases/download/v9.9.9/CreditCheckin.exe")
+        info = self._info(gh_url)
+        mirror = UpdateInfo(
+            current="0.1.0", latest="9.9.8", has_update=True,
+            download_url="https://dl.example.com/cc/CreditCheckin-9.9.8.exe")
+        calls = []
+
+        def fake(req, timeout=None):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            calls.append(url)
+            if "github.com" in url:
+                raise OSError("github blocked")
+            return self._resp(b"MZ" + b"\x00" * 64)
+
+        with mock.patch.object(updater, "_load_base_url",
+                               return_value="https://dl.example.com/cc"), \
+             mock.patch.object(updater, "_fetch_manifest", return_value=mirror), \
+             mock.patch.object(updater.urllib.request, "urlopen", side_effect=fake), \
+             mock.patch.object(updater.time, "sleep"):
+            with self.assertRaises(RuntimeError):
+                download_update(info, self.tmp)
+        self.assertFalse(any("dl.example.com" in c for c in calls))
 
     def test_downloads_valid_pe(self):
         url = f"https://github.com/{updater.GITHUB_REPO}/releases/download/v9.9.9/CreditCheckin.exe"

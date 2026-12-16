@@ -114,17 +114,17 @@ build.bat
 
 > 不会后台静默替换：必须用户点徽章确认。下载限定为本仓库的 Releases 地址并校验文件头，替换前备份旧 exe，失败自动回滚。
 
-#### 国内分发：自建更新源（推荐给访问 GitHub 困难的用户）
+#### 国内分发：自建更新源（给访问 GitHub 困难的用户）
 
-GitHub 在国内经常打不开或下载超时。程序支持**优先从你自己的服务器更新**，失败再自动回退 GitHub，国内用户可以做到「下载快、更新也快」。
+更新检查**优先走 GitHub**（官方 Release）；**连不上 GitHub 时自动回退到你的服务器**（读 `latest.json`）。如果 GitHub 能读到版本、下载却失败（网络差/代理干扰），也会切到服务器上的同版本文件兜底——有网络环境的用户照旧走 GitHub，没有环境的走国内源。
 
 **服务器目录**（一个静态目录即可，不需要后端）：
 
 ```
 /var/www/credit-checkin/
-├── latest.json                 版本清单（程序先读它）
+├── latest.json                 版本清单（GitHub 连不上时读它）
 ├── CreditCheckin.exe           固定名（一键更新用）
-└── CreditCheckin-0.1.11.exe    带版本号（手动下载用）
+└── CreditCheckin-0.1.13.exe    带版本号（手动下载用）
 ```
 
 `latest.json` 格式（`scripts/publish_update.py` 会自动生成，不要手写）：
