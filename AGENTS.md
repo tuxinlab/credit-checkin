@@ -132,6 +132,15 @@ D:\Program Files\workBuddy\
 - 候选安装目录额外扫 `<安装目录>/versions/<版本>/WorkBuddy-app.exe`，多版本取版本号最大的；
 - 回归测试：`test_launcher_skipped_and_versions_runtime_found`、`test_is_electron_runtime_uses_size`。
 
+### 401 + 非 JSON 响应不能判成契约漂移
+
+网关在凭据失效时常返回 401 + HTML/空 body。旧 `_request_step()` 在 JSON 解析失败且非 2xx 时无条件抛 `ContractDriftError`（"步骤 status 返回 HTTP 401 且响应不是 JSON"），后果：
+
+- 当天记录进入 `drift` **终态**，不会触发执行器的凭据自动恢复；
+- 用户重新配置凭据后点「立即签到」也会被去重跳过（界面显示「执行 N 项」里没有该账号），看起来像"没签到"。
+
+修复：`_request_step()` 对 401/403 且非 JSON 返回 `(None, status_code)`；`checkin()` 见到 `response is None` 直接 `_http_failure()` → `failed + auth_failure=True` → 执行器 `recover()`（本机登录态优先）。**JSON 401 仍走 verdict 判定**（尊重契约里的 `fatal`/`auth` 标记，不要无条件把所有 401 当 auth）。回归测试：`test_http_401_html_body_marks_auth_failure`、`test_http_403_empty_body_marks_auth_failure`。
+
 ### Qoder Global：401 不能被当成"没活动"
 
 早期 `verdicts` 没覆盖 401，失败被记成 `skipped`，看起来像"今天没活动"。现在契约里显式加了 `fatal` / `auth` 规则：明确提示凭据失效，先尝试 `refresher.py` 的 deviceToken 续期再重试一次。排障时先看 `python -m checkin errors` 的原始响应，别只看当日状态。

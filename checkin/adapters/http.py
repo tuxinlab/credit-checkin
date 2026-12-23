@@ -159,6 +159,13 @@ class ContractHttpAdapter(BaseAdapter):
                 response, status_code = self._request_step(step, account, token, d, mapping, cred)
             last_status_code = status_code
 
+            # 401/403 且响应不是 JSON（网关 HTML/空响应）：不能判成契约漂移，
+            # 直接按鉴权失败处理，让执行器触发凭据自动恢复。
+            if response is None:
+                steps_log.append({"id": step_id, "http_status": status_code,
+                                  "response": {}, "captured": {}})
+                return self._http_failure(status_code, "", merged, steps_log)
+
             self._validate_step_shape(step, response, status_code)
             if isinstance(response, dict):
                 merged.update(response)
@@ -317,6 +324,10 @@ class ContractHttpAdapter(BaseAdapter):
         try:
             response = json.loads(raw)
         except (ValueError, TypeError):
+            if status_code in (401, 403):
+                # 鉴权失败时网关常返回 HTML/空响应；返回 None 交给上层按鉴权失败处理
+                # （触发凭据恢复），不能记成"契约漂移"——那会让当天进入终态且不重跑。
+                return None, status_code
             if status_code < 200 or status_code >= 300:
                 raise ContractDriftError(
                     f"步骤 {step.get('id')} 返回 HTTP {status_code} 且响应不是 JSON",

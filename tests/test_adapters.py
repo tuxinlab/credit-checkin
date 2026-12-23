@@ -112,6 +112,31 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(out.auth_failure)
         self.assertFalse(out.retryable)
 
+    def test_http_401_html_body_marks_auth_failure(self):
+        """401 响应是 HTML 错误页（非 JSON）时也要判鉴权失效，不能判成契约漂移。
+
+        回归：网关 401 返回 HTML 时旧逻辑抛 ContractDriftError，当天记成"漂移"终态，
+        重新配置凭据后也不会自动重跑。
+        """
+        def fn(method, url, headers, body, timeout):
+            return 401, "<html>401 Unauthorized</html>"
+
+        adapter = ContractHttpAdapter(CONTRACT, http_fn=fn)
+        out = adapter.checkin(self.acc)
+        self.assertEqual(out.status, "failed")
+        self.assertTrue(out.auth_failure)
+        self.assertFalse(out.retryable)
+        self.assertIn("401", out.message)
+
+    def test_http_403_empty_body_marks_auth_failure(self):
+        def fn(method, url, headers, body, timeout):
+            return 403, ""
+
+        adapter = ContractHttpAdapter(CONTRACT, http_fn=fn)
+        out = adapter.checkin(self.acc)
+        self.assertEqual(out.status, "failed")
+        self.assertTrue(out.auth_failure)
+
     def test_2xx_success_still_works(self):
         """正常 2xx + 成功 body 不受状态码防护影响。"""
         adapter = ContractHttpAdapter(
