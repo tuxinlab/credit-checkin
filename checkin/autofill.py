@@ -88,6 +88,46 @@ def drive_roots() -> list[Path]:
     return roots
 
 
+_ELECTRON_MIN_BYTES = 30 * 1024 * 1024  # Electron 主程序 ~200MB；顶层启动器只有几百 KB
+
+
+def _is_electron_runtime(path: Path) -> bool:
+    """真正的 Electron 二进制体积很大；顶层 WorkBuddy.exe 只是启动器。
+
+    用启动器跑 ``-e`` 不会执行 Node 脚本，而是像正常启动一样挂起等待，
+    最后 20 秒超时（TimeoutExpired）。所以必须按体积把启动器排除掉。
+    """
+    try:
+        return path.is_file() and path.stat().st_size >= _ELECTRON_MIN_BYTES
+    except OSError:
+        return False
+
+
+def _scan_versions_runtime(install_dir: Path) -> Optional[Path]:
+    """新版安装布局：``<安装目录>/versions/<版本>/WorkBuddy-app.exe``。
+
+    同机可能留有多个版本目录，取版本号最大的一个。
+    """
+    versions = install_dir / "versions"
+    try:
+        if not versions.is_dir():
+            return None
+        folders = [d for d in versions.iterdir()
+                   if d.is_dir() and re.fullmatch(r"\d+(\.\d+)*", d.name)]
+    except OSError:
+        return None
+    folders.sort(key=lambda d: tuple(int(x) for x in d.name.split(".")), reverse=True)
+    for folder in folders:
+        for name in ("WorkBuddy-app.exe", "WorkBuddy.exe"):
+            candidate = folder / name
+            if _is_electron_runtime(candidate):
+                return candidate
+        for candidate in sorted(folder.glob("*.exe")):
+            if _is_electron_runtime(candidate):
+                return candidate
+    return None
+
+
 def find_runtime() -> Optional[Path]:
     """探测 WorkBuddy 的 Electron 运行时 exe。"""
     override = os.environ.get("WORKBUDDY_EXE", "").strip()
@@ -95,8 +135,9 @@ def find_runtime() -> Optional[Path]:
         return Path(override)
 
     # 1) 运行中的进程路径：用户装在哪都能找到
-    for proc_path in running_process_paths("WorkBuddy"):
-        if proc_path.is_file() and "workbuddy" in proc_path.name.lower():
+    #    新版主进程叫 WorkBuddy-app（真正 Electron 二进制）；WorkBuddy 是启动器
+    for proc_path in running_process_paths("WorkBuddy", "WorkBuddy-app"):
+        if "workbuddy" in proc_path.name.lower() and _is_electron_runtime(proc_path):
             return proc_path
 
     local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
@@ -115,8 +156,12 @@ def find_runtime() -> Optional[Path]:
         candidates.append(root / "Program Files (x86)" / "WorkBuddy" / "WorkBuddy.exe")
 
     for p in candidates:
-        if p.is_file():
+        if _is_electron_runtime(p):
             return p
+        # 新版布局：真正的 Electron 主程序在同目录 versions/<版本>/ 下
+        found = _scan_versions_runtime(p.parent)
+        if found:
+            return found
     return None
 
 

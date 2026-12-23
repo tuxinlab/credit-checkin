@@ -114,6 +114,24 @@ Web 面板是多线程，`config.json` 的每次"读→改→写"都必须是原
 
 注意 `need_login` 信号只在 `attempt < max_attempts` 的恢复分支里产生；`max_attempts=1` 时不触发恢复（不阻塞快速失败语义）。回归测试：`test_local_recovery_then_retry_uses_new_token_and_fields`、`test_need_login_signal_when_all_recovery_fails`、`test_recover_prefers_local_over_refresh_token`、`test_recover_qoder_local_then_refresh_then_need_login`。
 
+### WorkBuddy 自动获取：顶层 WorkBuddy.exe 是启动器，要挑 versions/<版本>/WorkBuddy-app.exe
+
+新版 WorkBuddy 安装布局是多版本共存：
+
+```
+D:\Program Files\workBuddy\
+├── WorkBuddy.exe                      ~532KB 启动器（launcher），不是 Electron
+└── versions\5.13.2\WorkBuddy-app.exe  ~196MB 真正的 Electron 主程序
+```
+
+自动获取靠 `ELECTRON_RUN_AS_NODE=1 <exe> -e <script>` 执行解密脚本。拿顶层 `WorkBuddy.exe` 跑不会执行脚本，而是像正常启动一样挂起（等单实例/更新器），最终 20 秒 `TimeoutExpired` —— 这正是用户截图里那条报错。
+
+修复（`autofill.find_runtime()`）：
+- `_is_electron_runtime()` 按体积判断（≥30MB）排除启动器，不要只看 `is_file()`；
+- 进程探测同时查 `WorkBuddy` 和 `WorkBuddy-app`（`Get-Process -Name` 是精确匹配，只查 WorkBuddy 只会拿到启动器）；
+- 候选安装目录额外扫 `<安装目录>/versions/<版本>/WorkBuddy-app.exe`，多版本取版本号最大的；
+- 回归测试：`test_launcher_skipped_and_versions_runtime_found`、`test_is_electron_runtime_uses_size`。
+
 ### Qoder Global：401 不能被当成"没活动"
 
 早期 `verdicts` 没覆盖 401，失败被记成 `skipped`，看起来像"今天没活动"。现在契约里显式加了 `fatal` / `auth` 规则：明确提示凭据失效，先尝试 `refresher.py` 的 deviceToken 续期再重试一次。排障时先看 `python -m checkin errors` 的原始响应，别只看当日状态。

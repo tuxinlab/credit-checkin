@@ -1,6 +1,7 @@
 """自动凭据获取测试：路径探测、无运行时/无凭据时的安全失败。"""
 from __future__ import annotations
 
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -83,10 +84,10 @@ class FindRuntimeTests(unittest.TestCase):
     """运行时探测：客户端装在非系统盘时也必须能找到（否则自动获取失效）。"""
 
     def test_prefers_running_process_path(self):
-        fake = Path("D:/Program Files/workBuddy/WorkBuddy.exe")
+        fake = Path("D:/Program Files/workBuddy/versions/5.13.2/WorkBuddy-app.exe")
         with mock.patch.dict("os.environ", {"WORKBUDDY_EXE": ""}), \
              mock.patch.object(autofill, "running_process_paths", return_value=[fake]), \
-             mock.patch.object(Path, "is_file", return_value=True):
+             mock.patch.object(autofill, "_is_electron_runtime", return_value=True):
             self.assertEqual(autofill.find_runtime(), fake)
 
     def test_env_override_wins(self):
@@ -94,25 +95,59 @@ class FindRuntimeTests(unittest.TestCase):
              mock.patch.object(Path, "is_file", return_value=True):
             self.assertEqual(autofill.find_runtime(), Path("C:/x/WorkBuddy.exe"))
 
+    def test_launcher_skipped_and_versions_runtime_found(self):
+        """顶层 WorkBuddy.exe 是启动器（几百 KB），必须挑出 versions 下的 Electron 主程序。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            install = root / "Programs" / "WorkBuddy"
+            (install / "versions" / "5.13.1").mkdir(parents=True)
+            (install / "versions" / "5.13.2").mkdir(parents=True)
+            launcher = install / "WorkBuddy.exe"
+            launcher.write_bytes(b"launcher")
+            (install / "versions" / "5.13.1" / "WorkBuddy-app.exe").write_bytes(b"old")
+            newest = install / "versions" / "5.13.2" / "WorkBuddy-app.exe"
+            newest.write_bytes(b"new")
+
+            def fake_is_electron(path):
+                return path.name == "WorkBuddy-app.exe"
+
+            with mock.patch.dict("os.environ",
+                                 {"WORKBUDDY_EXE": "", "LOCALAPPDATA": str(root)}), \
+                 mock.patch.object(autofill, "running_process_paths",
+                                   return_value=[launcher]), \
+                 mock.patch.object(autofill, "drive_roots", return_value=[]), \
+                 mock.patch.object(autofill, "_is_electron_runtime",
+                                   side_effect=fake_is_electron):
+                self.assertEqual(autofill.find_runtime(), newest)
+
+    def test_is_electron_runtime_uses_size(self):
+        with tempfile.TemporaryDirectory() as td:
+            small = Path(td) / "WorkBuddy.exe"
+            small.write_bytes(b"x" * 16)
+            self.assertFalse(autofill._is_electron_runtime(small))
+            with mock.patch.object(autofill, "_ELECTRON_MIN_BYTES", 8):
+                self.assertTrue(autofill._is_electron_runtime(small))
+
     def test_falls_back_to_non_system_drive(self):
         """没有运行中进程时，也要扫非系统盘的 Program Files。"""
         target = Path("D:/Program Files/WorkBuddy/WorkBuddy.exe")
 
-        def only_target_exists(self):
-            return self.as_posix().lower() == target.as_posix().lower()
+        def only_target_is_runtime(path):
+            return path.as_posix().lower() == target.as_posix().lower()
 
         with mock.patch.dict("os.environ", {"WORKBUDDY_EXE": ""}), \
              mock.patch.object(autofill, "running_process_paths", return_value=[]), \
              mock.patch.object(autofill, "drive_roots",
                                return_value=[Path("C:/"), Path("D:/")]), \
-             mock.patch.object(Path, "is_file", only_target_exists):
+             mock.patch.object(autofill, "_is_electron_runtime",
+                               side_effect=only_target_is_runtime):
             self.assertEqual(autofill.find_runtime(), target)
 
     def test_returns_none_when_absent(self):
         with mock.patch.dict("os.environ", {"WORKBUDDY_EXE": ""}), \
              mock.patch.object(autofill, "running_process_paths", return_value=[]), \
              mock.patch.object(autofill, "drive_roots", return_value=[Path("C:/")]), \
-             mock.patch.object(Path, "is_file", return_value=False):
+             mock.patch.object(autofill, "_is_electron_runtime", return_value=False):
             self.assertIsNone(autofill.find_runtime())
 
 
